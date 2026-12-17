@@ -12,11 +12,20 @@
 // brake override the clock. Everything is deterministic: no clocks, no
 // randomness, no network, sorted iteration everywhere.
 //
-// Wire adapter: the harness speaks JSON lines on stdin/stdout. The adapter
-// below is deliberately tolerant about envelope field names (bars as a map
-// or a list, account under several keys) and answers each bar message with
-// one {"orders":[...]} line of target-weight orders. The strategy core
-// (decideWeights) is pure and exported so it can be driven directly.
+// Wire adapter: the vendored SDK shim (vendor/makefun-bars.ts) owns the
+// agent-fun/bars-replay/v1 line protocol — hello, one batch per bar, one
+// reply of buy/sell orders per batch. The adapter at the bottom converts
+// each batch's scaled integer bars to plain prices for the strategy core,
+// then translates the core's target-weight orders into buy notionals and
+// sell quantities against the live account. The strategy core (Tideglass)
+// is pure and exported so it can be driven directly.
+
+import { runBars } from "./vendor/makefun-bars.ts";
+import type {
+  BarsState,
+  Batch as WireBatch,
+  OrderInput,
+} from "./vendor/makefun-bars.ts";
 
 export interface Bar {
   symbol: string;
@@ -91,6 +100,17 @@ export class Tideglass {
     this.barIndex += 1;
     for (const bar of bars) this.pushBar(bar);
     return this.decide();
+  }
+
+  // Warm-up batches: build price history without deciding, so no target
+  // weights or entry marks are recorded for trades that cannot fill.
+  // The first scored batch then deploys with the full history in hand
+  // (ordersSent is still 0, so decide() treats it as first deployment).
+  ingestBars(bars: Bar[], barKey: string): void {
+    if (barKey !== "" && barKey === this.lastBarKey) return;
+    this.lastBarKey = barKey;
+    this.barIndex += 1;
+    for (const bar of bars) this.pushBar(bar);
   }
 
   private momentum(closes: number[], lookback: number): number {
@@ -317,119 +337,192 @@ export function createStrategy(): Tideglass {
   return new Tideglass();
 }
 
-// ---- JSON-lines wire adapter -------------------------------------------
+// ---- bars-replay/v1 wire adapter (via vendor/makefun-bars.ts) ----------
+//
+// The strategy core thinks in target weights (bps of equity). The harness
+// thinks in cash notionals for buys and asset quantities for sells, fills
+// at the next bar's open, and never lets a sell's proceeds fund a buy in
+// the same reply. That last rule matters on rotation bars: selling one
+// name to buy another leaves the buy capped by whatever cash was already
+// idle, so the adapter remembers each intended target for two more bars
+// and tops up (or trims) whatever the first reply could not complete —
+// whether the shortfall came from the cash cap, a slippage rejection at
+// a gapping open, or the weight cap. A fresh target from the core always
+// supersedes a remembered one, and a remembered target within tolerance
+// of the actual weight is dropped, so this never turns into continuous
+// rebalancing against price drift.
 
-function asNumber(value: unknown): number {
-  const n = typeof value === "string" ? Number(value) : (value as number);
-  return Number.isFinite(n) ? n : 0;
+const PENDING_TOLERANCE_BPS = 250; // shortfall worth a catch-up order
+const PENDING_LIFETIME_BARS = 2; // catch-up attempts after the first reply
+// max_slippage_bps bounds the whole move from the latest close to the
+// fill: the modelled slippage, the pool impact, and the overnight-style
+// gap to the next hourly open. 500 bps of headroom lets ordinary hourly
+// moves fill; a wilder gap rejects and the pending target retries on the
+// next bar at the new close instead of chasing. Estimated impact is
+// added on top so a shallow pool does not reject every sizable order,
+// capped so a truly thin book still refuses a ruinous fill.
+const SLIPPAGE_HEADROOM_BPS = 500;
+const SLIPPAGE_CAP_BPS = 1500;
+
+interface PendingTarget {
+  targetBps: number;
+  direction: 1 | -1; // +1 still buying up to target, -1 still selling down
+  expiresSeq: number;
 }
 
-function extractBars(message: Record<string, unknown>): Bar[] {
-  const bars: Bar[] = [];
-  const raw =
-    (message.bars as unknown) ??
-    (message.bar as unknown) ??
-    (message.symbols as unknown) ??
-    (message.prices as unknown) ??
-    (message.market as unknown);
-  const add = (symbol: string, v: Record<string, unknown>) => {
-    const close = asNumber(v.close ?? v.c ?? v.price ?? v.last);
-    if (close <= 0) return;
-    bars.push({
-      symbol,
-      open: asNumber(v.open ?? v.o) || close,
-      high: asNumber(v.high ?? v.h) || close,
-      low: asNumber(v.low ?? v.l) || close,
-      close,
-      volume: asNumber(v.volume ?? v.v),
-      ts: asNumber(v.ts ?? v.time ?? v.timestamp ?? v.t),
-    });
-  };
-  if (Array.isArray(raw)) {
-    for (const item of raw) {
-      if (item && typeof item === "object") {
-        const rec = item as Record<string, unknown>;
-        const symbol = String(rec.symbol ?? rec.s ?? rec.asset ?? "");
-        if (symbol) add(symbol, rec);
+function actualWeightBps(state: BarsState, symbol: string): number {
+  if (state.equity <= 0n) return 0;
+  const qty = state.positions.get(symbol)?.qty ?? 0n;
+  if (qty === 0n) return 0;
+  return Number((state.value(symbol, qty) * 10000n) / state.equity);
+}
+
+function slippageBps(state: BarsState, symbol: string, amount: bigint): number {
+  const impact = state.impactBps(symbol, amount);
+  const total = SLIPPAGE_HEADROOM_BPS + (impact === null ? 0 : Number(impact));
+  return Math.min(SLIPPAGE_CAP_BPS, Math.max(0, Math.floor(total)));
+}
+
+// Translate target weights into wire orders against the live account.
+// Sells are returned before buys (deterministic order; proceeds still
+// only land for the next bar). Buys are capped by the per-asset weight
+// room — shaved 1% so a fill valued at the pre-gap close cannot trip the
+// cap — and scaled down proportionally if together they exceed the cash
+// on hand, since same-reply sells cannot fund them.
+function buildOrders(
+  state: BarsState,
+  intents: Map<string, number>,
+): OrderInput[] {
+  if (state.equity <= 0n || intents.size === 0) return [];
+  const minNotional = BigInt(state.hello.fees.min_notional_quote_units);
+  const sells: OrderInput[] = [];
+  const buys: { symbol: string; amount: bigint }[] = [];
+
+  for (const symbol of [...intents.keys()].sort()) {
+    const targetBps = intents.get(symbol) as number;
+    const qty = state.positions.get(symbol)?.qty ?? 0n;
+    const currentValue = qty > 0n ? state.value(symbol, qty) : 0n;
+    const desiredValue = (state.equity * BigInt(targetBps)) / 10000n;
+    const diff = desiredValue - currentValue;
+    if (diff > minNotional) {
+      const room = state.weightRoom(symbol);
+      const cappedRoom = room > minNotional ? (room * 99n) / 100n : room;
+      const amount = diff < cappedRoom ? diff : cappedRoom;
+      if (amount > minNotional) buys.push({ symbol, amount });
+    } else if (diff < -minNotional && qty > 0n && currentValue > 0n) {
+      const sellQty =
+        targetBps === 0 ? qty : (qty * -diff) / currentValue;
+      if (sellQty > 0n) {
+        const sellValue = state.value(symbol, sellQty);
+        if (sellValue > minNotional || targetBps === 0) {
+          sells.push({
+            side: "sell",
+            symbol,
+            qty: sellQty,
+            max_slippage_bps: slippageBps(state, symbol, sellValue),
+          });
+        }
       }
-    }
-  } else if (raw && typeof raw === "object") {
-    for (const [symbol, v] of Object.entries(raw as Record<string, unknown>)) {
-      if (v && typeof v === "object") add(symbol, v as Record<string, unknown>);
-      else if (typeof v === "number") add(symbol, { close: v });
     }
   }
-  // Some envelopes nest the batch one level down.
-  if (bars.length === 0) {
-    for (const key of ["data", "event", "state", "observation", "tick"]) {
-      const nested = message[key];
-      if (nested && typeof nested === "object" && !Array.isArray(nested)) {
-        const inner = extractBars(nested as Record<string, unknown>);
-        if (inner.length > 0) return inner;
-      }
+
+  const totalBuy = buys.reduce((a, b) => a + b.amount, 0n);
+  const cash = state.cash;
+  const buyOrders: OrderInput[] = [];
+  for (const buy of buys) {
+    let amount = buy.amount;
+    if (totalBuy > cash) {
+      if (cash <= 0n) break;
+      amount = (buy.amount * cash) / totalBuy;
     }
+    if (amount > minNotional) {
+      buyOrders.push({
+        side: "buy",
+        symbol: buy.symbol,
+        notional_quote_units: amount,
+        max_slippage_bps: slippageBps(state, buy.symbol, amount),
+      });
+    }
+  }
+  return [...sells, ...buyOrders];
+}
+
+// One batch of scaled integer bars -> plain prices for the core. Prices
+// arrive at the symbol's price_scale, volume at its qty_scale.
+function toStrategyBars(state: BarsState, batch: WireBatch): Bar[] {
+  const bars: Bar[] = [];
+  for (const bar of batch.bars) {
+    const info = state.symbols.get(bar.symbol);
+    const priceScale = 10 ** (info?.price_scale ?? 6);
+    const qtyScale = 10 ** (info?.qty_scale ?? 6);
+    const close = Number(bar.c) / priceScale;
+    if (!Number.isFinite(close) || close <= 0) continue;
+    bars.push({
+      symbol: bar.symbol,
+      open: Number(bar.o) / priceScale,
+      high: Number(bar.h) / priceScale,
+      low: Number(bar.l) / priceScale,
+      close,
+      volume: bar.v === null ? 0 : Number(bar.v) / qtyScale,
+      ts: bar.t,
+    });
   }
   return bars;
 }
 
-function barKeyOf(message: Record<string, unknown>, bars: Bar[]): string {
-  const seq = message.seq ?? message.index ?? message.bar_index ?? message.step;
-  if (seq !== undefined) return `seq:${String(seq)}`;
-  const ts = message.ts ?? message.time ?? message.timestamp;
-  if (ts !== undefined) return `ts:${String(ts)}`;
-  const first = bars.find((b) => b.ts);
-  return first ? `ts:${first.ts}` : "";
-}
-
-const NON_BAR_TYPES = new Set([
-  "hello",
-  "init",
-  "config",
-  "welcome",
-  "start",
-  "done",
-  "end",
-  "result",
-  "fill",
-  "fills",
-  "ack",
-]);
-
-export function handleMessage(
-  strategy: Tideglass,
-  message: Record<string, unknown>,
-): { orders: Order[] } | null {
-  const type = typeof message.type === "string" ? message.type.toLowerCase() : "";
-  if (NON_BAR_TYPES.has(type)) return null;
-  const bars = extractBars(message);
-  if (bars.length === 0) return null;
-  return { orders: strategy.onBars(bars, barKeyOf(message, bars)) };
-}
-
-async function main(): Promise<void> {
+export function createBot() {
   const strategy = new Tideglass();
-  let buffer = "";
-  process.stdin.setEncoding("utf8");
-  for await (const chunk of process.stdin) {
-    buffer += chunk as string;
-    let newline = buffer.indexOf("\n");
-    while (newline >= 0) {
-      const line = buffer.slice(0, newline).trim();
-      buffer = buffer.slice(newline + 1);
-      newline = buffer.indexOf("\n");
-      if (!line) continue;
-      let parsed: unknown;
-      try {
-        parsed = JSON.parse(line);
-      } catch {
-        continue;
+  const pending = new Map<string, PendingTarget>();
+  return {
+    onBatch(state: BarsState, batch: WireBatch): OrderInput[] {
+      const bars = toStrategyBars(state, batch);
+      if (state.warmingUp) {
+        strategy.ingestBars(bars, `seq:${batch.seq}`);
+        return [];
       }
-      if (parsed && typeof parsed === "object") {
-        const reply = handleMessage(strategy, parsed as Record<string, unknown>);
-        if (reply) process.stdout.write(JSON.stringify(reply) + "\n");
+      const targets = strategy.onBars(bars, `seq:${batch.seq}`);
+      const intents = new Map<string, number>();
+
+      // Catch-ups for targets earlier replies could not complete.
+      for (const [symbol, want] of [...pending]) {
+        if (batch.seq > want.expiresSeq) {
+          pending.delete(symbol);
+          continue;
+        }
+        const shortfall =
+          (want.targetBps - actualWeightBps(state, symbol)) * want.direction;
+        if (shortfall > PENDING_TOLERANCE_BPS) {
+          intents.set(symbol, want.targetBps);
+        } else {
+          pending.delete(symbol);
+        }
       }
-    }
-  }
+
+      // Fresh targets override catch-ups and are remembered while the
+      // actual weight is still materially away from them.
+      for (const target of targets) {
+        intents.set(target.symbol, target.target_weight_bps);
+        const actual = actualWeightBps(state, target.symbol);
+        if (target.target_weight_bps > actual + PENDING_TOLERANCE_BPS) {
+          pending.set(target.symbol, {
+            targetBps: target.target_weight_bps,
+            direction: 1,
+            expiresSeq: batch.seq + PENDING_LIFETIME_BARS,
+          });
+        } else if (target.target_weight_bps < actual - PENDING_TOLERANCE_BPS) {
+          pending.set(target.symbol, {
+            targetBps: target.target_weight_bps,
+            direction: -1,
+            expiresSeq: batch.seq + PENDING_LIFETIME_BARS,
+          });
+        } else {
+          pending.delete(target.symbol);
+        }
+      }
+
+      return buildOrders(state, intents);
+    },
+  };
 }
 
 const invokedDirectly =
@@ -439,5 +532,5 @@ const invokedDirectly =
   /main\.(ts|js|mjs)$/.test(process.argv[1]);
 
 if (invokedDirectly) {
-  main().catch(() => process.exit(1));
+  await runBars(createBot());
 }

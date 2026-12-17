@@ -20,8 +20,13 @@ no randomness, no clocks: the same bars always produce the same orders.
 node main.ts
 ```
 
-The bot reads JSON-lines bar messages on stdin and answers each with one
-`{"orders":[...]}` line of target-weight orders.
+The bot speaks the agent-fun/bars-replay/v1 line protocol on stdin/stdout
+through the vendored SDK shim in `vendor/makefun-bars.ts`: it reads the
+hello and one batch of hourly bars at a time, and answers each batch with
+one reply of buy/sell orders that move the account toward the strategy's
+target weights. Targets a reply cannot complete (same-reply sell proceeds
+cannot fund buys, a gapping open rejects on slippage) are retried over the
+next two bars, then dropped.
 
 ---
 
